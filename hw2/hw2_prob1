@@ -1,0 +1,179 @@
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split, cross_validate, StratifiedKFold
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.naive_bayes import GaussianNB
+from sklearn.metrics import classification_report, roc_curve, auc, confusion_matrix, ConfusionMatrixDisplay
+
+# -----------------------
+# Load dataset
+# -----------------------
+data = pd.read_csv("WA_Fn-UseC_-Telco-Customer-Churn.csv")
+
+# Target variable: convert Yes/No -> 1/0
+y = data['Churn'].map({'Yes': 1, 'No': 0})
+X = data.drop('Churn', axis=1)
+
+# -----------------------
+# Identify feature types
+# -----------------------
+num_features = X.select_dtypes(include=['int64', 'float64']).columns
+cat_features = X.select_dtypes(include=['object']).columns
+
+# -----------------------
+# Imputers
+# -----------------------
+categorical_imputer = SimpleImputer(strategy='most_frequent')
+numerical_imputer = SimpleImputer(strategy='constant', fill_value=0)
+
+# -----------------------
+# OneHotEncoder
+# -----------------------
+onehot = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
+
+# -----------------------
+# Pipelines for preprocessing
+# -----------------------
+categorical_transformer = Pipeline(steps=[
+    ('imputer', categorical_imputer),
+    ('onehot', onehot)
+])
+
+numerical_transformer = Pipeline(steps=[
+    ('imputer', numerical_imputer),
+    ('scaler', StandardScaler())
+])
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ('num', numerical_transformer, num_features),
+        ('cat', categorical_transformer, cat_features)
+    ])
+
+# -----------------------
+# Define models
+# -----------------------
+logreg_pipeline = Pipeline(steps=[
+    ('preprocessor', preprocessor),
+    ('classifier', LogisticRegression(max_iter=1000))
+])
+
+nb_pipeline = Pipeline(steps=[
+    ('preprocessor', preprocessor),
+    ('classifier', GaussianNB())
+])
+
+# -----------------------
+# Cross-validation
+# -----------------------
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+scoring = ['accuracy', 'precision', 'recall', 'f1', 'roc_auc']
+
+logreg_cv = cross_validate(logreg_pipeline, X, y, cv=cv, scoring=scoring)
+nb_cv = cross_validate(nb_pipeline, X, y, cv=cv, scoring=scoring)
+
+def summarize_cv_results(cv_results, model_name):
+    print(f"===== {model_name} (5-Fold CV Averages) =====")
+    for metric in scoring:
+        mean_score = np.mean(cv_results[f'test_{metric}'])
+        print(f"{metric}: {mean_score:.4f}")
+    print("")
+
+summarize_cv_results(logreg_cv, "Logistic Regression")
+summarize_cv_results(nb_cv, "Naive Bayes")
+
+# -----------------------
+# Train/test split
+# -----------------------
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+logreg_pipeline.fit(X_train, y_train)
+nb_pipeline.fit(X_train, y_train)
+
+y_pred_logreg = logreg_pipeline.predict(X_test)
+y_pred_nb = nb_pipeline.predict(X_test)
+
+# -----------------------
+# Plots
+# -----------------------
+
+# 1. Churn Distribution
+plt.figure(figsize=(6,4))
+sns.countplot(x=y, palette="Set2")
+plt.title("Churn Distribution")
+plt.xticks([0,1], ["No Churn","Churn"])
+plt.ylabel("Count")
+plt.show()
+
+# 2. Correlation Heatmap (numerical features)
+plt.figure(figsize=(10,6))
+corr = data[num_features].corr()
+sns.heatmap(corr, annot=True, fmt=".2f", cmap="coolwarm")
+plt.title("Correlation Heatmap with Churn")
+plt.show()
+
+# 3. ROC Curves
+y_prob_logreg = logreg_pipeline.predict_proba(X_test)[:,1]
+y_prob_nb = nb_pipeline.predict_proba(X_test)[:,1]
+
+fpr_log, tpr_log, _ = roc_curve(y_test, y_prob_logreg)
+fpr_nb, tpr_nb, _ = roc_curve(y_test, y_prob_nb)
+
+plt.figure(figsize=(6,6))
+plt.plot(fpr_log, tpr_log, label=f"Logistic Regression (AUC={auc(fpr_log,tpr_log):.2f})")
+plt.plot(fpr_nb, tpr_nb, label=f"Naive Bayes (AUC={auc(fpr_nb,tpr_nb):.2f})")
+plt.plot([0,1],[0,1],'k--')
+plt.xlabel("False Positive Rate")
+plt.ylabel("True Positive Rate")
+plt.title("ROC Curve Comparison")
+plt.legend()
+plt.show()
+
+# 4. Confusion Matrices
+fig, axes = plt.subplots(1,2,figsize=(12,5))
+
+cm_log = confusion_matrix(y_test, y_pred_logreg)
+cm_nb = confusion_matrix(y_test, y_pred_nb)
+
+ConfusionMatrixDisplay(cm_log, display_labels=["No Churn","Churn"]).plot(ax=axes[0], cmap="Blues", values_format="d")
+axes[0].set_title("Logistic Regression")
+
+ConfusionMatrixDisplay(cm_nb, display_labels=["No Churn","Churn"]).plot(ax=axes[1], cmap="Blues", values_format="d")
+axes[1].set_title("Naive Bayes")
+
+plt.show()
+
+# 5. Feature Importance (Logistic Regression)
+feature_names_num = num_features
+feature_names_cat = logreg_pipeline.named_steps['preprocessor'] \
+                     .named_transformers_['cat'] \
+                     .named_steps['onehot'] \
+                     .get_feature_names_out(cat_features)
+all_feature_names = np.concatenate([feature_names_num, feature_names_cat])
+
+coeffs = logreg_pipeline.named_steps['classifier'].coef_[0]
+importance = pd.DataFrame({"Feature":all_feature_names, "Coefficient":coeffs}).sort_values(by="Coefficient", ascending=False)
+
+plt.figure(figsize=(10,6))
+sns.barplot(data=importance.head(15), x="Coefficient", y="Feature", palette="viridis")
+plt.title("Top 15 Features Driving Churn (Logistic Regression)")
+plt.show()
+
+# -----------------------
+# Classification Reports
+# -----------------------
+print("===== Logistic Regression (Test Set) =====")
+print(classification_report(y_test, y_pred_logreg))
+
+print("===== Naive Bayes (Test Set) =====")
+print(classification_report(y_test, y_pred_nb))
